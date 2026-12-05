@@ -202,16 +202,18 @@ wbCompiler('python').catch(() => {}) // load Wandbox's compiler list now, so the
 // Handles every /api/* request. Used by server.js (local / any Node host) and api/index.js (Vercel).
 // Returns false for anything that is not an API route, so the caller can serve the page instead.
 export async function handleApi(req, res) {
-  if (!req.url.startsWith('/api/')) return false
+  // Match on the path only: hosts may add query parameters (Vercel's rewrite does).
+  const p = req.url.split('?')[0], m = req.method
+  if (!p.startsWith('/api/')) return false
   try {
     if (AUTH && await auth.api(req, res)) return true
-    if (req.method === 'POST' && req.url === '/api/chat') await chat(req, res)
-    else if (req.method === 'GET' && req.url === '/api/health') send(res, 200, { ok: true, provider: PROVIDER, configured: !!KEY })
-    else if (req.method === 'POST' && req.url === '/api/run') await run(req, res)
+    if (m === 'POST' && p === '/api/chat') await chat(req, res)
+    else if (m === 'GET' && p === '/api/health') send(res, 200, { ok: true, provider: PROVIDER, configured: !!KEY })
+    else if (m === 'POST' && p === '/api/run') await run(req, res)
     else send(res, 404, { error: 'Not found' })
   } catch (e) {
     // A bug in one request must never take the whole server down.
-    console.error('Unexpected error on', req.method, req.url, '-', e)
+    console.error('Unexpected error on', m, p, '-', e)
     if (!res.headersSent) send(res, 500, { error: 'Server error. Please try again.' }); else res.end()
   }
   return true
