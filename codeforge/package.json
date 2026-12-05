@@ -7,8 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "server": "node --env-file=.env server.js",
-    "start": "vite build && node --env-file=.env server.js"
+    "server": "node --env-file-if-exists=.env server.js",
+    "start": "vite build && node --env-file-if-exists=.env server.js"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.6.0",

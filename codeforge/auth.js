@@ -28,6 +28,8 @@ async function setup() {
   await q("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT ''")
   await q('CREATE INDEX IF NOT EXISTS workspaces_user_idx ON workspaces(user_id)')
   await q('CREATE TABLE IF NOT EXISTS app_settings (key text PRIMARY KEY, value text NOT NULL)')
+  // Failed login attempts, kept in the database so the limit holds across serverless instances (Vercel).
+  await q('CREATE TABLE IF NOT EXISTS login_attempts (k text PRIMARY KEY, n int NOT NULL DEFAULT 0, at timestamptz NOT NULL DEFAULT now())')
   // Session-signing secret: SESSION_SECRET from .env, otherwise one generated once and kept in the database.
   if (!SECRET) {
     await q("INSERT INTO app_settings (key, value) VALUES ('session_secret', $1) ON CONFLICT (key) DO NOTHING", [crypto.randomBytes(32).toString('hex')])
@@ -36,7 +38,10 @@ async function setup() {
   console.log('Connected to Postgres; accounts and workspaces are stored in the database.')
 }
 class DbError extends Error {}
-const init = () => ready || (ready = setup().catch(e => {
+// Two instances starting at once (common on Vercel) can race on CREATE TABLE IF NOT EXISTS and get a duplicate-key
+// error from Postgres; the table exists by then, so simply run the setup again.
+const RACE = ['23505', '42P07']
+const init = () => ready || (ready = setup().catch(e => RACE.includes(e.code) ? setup() : Promise.reject(e)).catch(e => {
   ready = null
   if (e instanceof DbError) throw e
   console.error('Could not connect to the database:', e.message)
@@ -50,8 +55,9 @@ setInterval(() => { if (pool && SECRET && Date.now() - lastUse < 20 * 60000) q('
 
 const json = (res, c, o, h = {}) => { res.writeHead(c, { 'Content-Type': 'application/json', ...h }); res.end(JSON.stringify(o)); return true }
 const sign = v => SECRET ? crypto.createHmac('sha256', SECRET).update(v).digest('base64url') : ''
-const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b))
-const cookie = (v, age) => `cf_sid=${v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${process.env.COOKIE_SECURE ? '; Secure' : ''}`
+// Compare byte lengths, not string lengths: timingSafeEqual throws on buffers of different sizes (e.g. a cookie with "é").
+const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y) }
+const cookie = (v, age) => `cf_sid=${v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${process.env.COOKIE_SECURE || process.env.VERCEL ? '; Secure' : ''}`
 // The signed cookie also carries the name and email, so "who am I" needs no database query.
 const issue = u => { const b = Buffer.from(JSON.stringify({ uid: u.id, name: u.name, email: u.email, exp: Date.now() + 7 * 864e5 })).toString('base64url'); return cookie(b + '.' + sign(b), 604800) }
 const session = req => { const m = /(?:^|; )cf_sid=([^;]+)/.exec(req.headers.cookie || ''); if (!m) return null; const [b, s] = m[1].split('.'); if (!s || !same(sign(b), s)) return null
@@ -62,10 +68,13 @@ const WS = 'id, name, description, lang, codes, stdin, updated'
 class BadRequest extends Error {}
 const body = async req => { let r = ''; for await (const c of req) { r += c; if (r.length > 300000) throw new BadRequest() } try { return r ? JSON.parse(r) : {} } catch { throw new BadRequest() } }
 export const isAuthed = req => !!session(req)
+// The visitor's IP. Behind Vercel's proxy the socket address is the proxy, so use the header Vercel sets;
+// elsewhere that header could be faked by the client, so it is ignored.
+const clientIp = req => (process.env.VERCEL && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || ''
 // The session-signing secret is loaded from the database at startup; wait for it so requests sent right after a
 // restart aren't wrongly treated as logged out.
 export const whenReady = () => SECRET ? null : init().catch(() => {})
-const tries = new Map(), LANGS = ['cpp', 'java', 'python', 'javascript', 'web'], CODE_KEYS = ['cpp', 'java', 'python', 'javascript', 'html', 'css', 'webjs']
+const LANGS = ['cpp', 'java', 'python', 'javascript', 'web'], CODE_KEYS = ['cpp', 'java', 'python', 'javascript', 'html', 'css', 'webjs']
 
 export async function api(req, res) {
   const p = new URL(req.url, 'http://x').pathname, m = req.method
@@ -87,13 +96,21 @@ export async function api(req, res) {
       return json(res, 201, { user: pub(u) }, { 'Set-Cookie': issue(u) })
     }
     if (p === '/api/login' && m === 'POST') {
-      const email = String(b.email || '').trim().toLowerCase(), k = req.socket.remoteAddress + email, t = tries.get(k) || { n: 0, at: Date.now() }
-      if (Date.now() - t.at > 6e5) { t.n = 0; t.at = Date.now() }
-      if (t.n >= 10) return json(res, 429, { error: 'Too many attempts. Try again in a few minutes.' })
-      const u = (await q('SELECT * FROM users WHERE email = $1', [email])).rows[0]
-      const ok = u && same(await scrypt(String(b.password || ''), u.salt), u.hash)
-      if (!ok) { t.n++; tries.set(k, t); return json(res, 401, { error: 'Incorrect email or password.' }) }
-      tries.delete(k); return json(res, 200, { user: pub(u) }, { 'Set-Cookie': issue(u) })
+      // At most 10 failed attempts per IP + email in a 10-minute window.
+      const email = String(b.email || '').trim().toLowerCase(), k = clientIp(req) + '|' + email
+      const [att, found] = await Promise.all([
+        q(`SELECT n FROM login_attempts WHERE k = $1 AND at > now() - interval '10 minutes'`, [k]),
+        q('SELECT * FROM users WHERE email = $1', [email])])
+      if ((att.rows[0]?.n || 0) >= 10) return json(res, 429, { error: 'Too many attempts. Try again in a few minutes.' })
+      const u = found.rows[0], ok = u && same(await scrypt(String(b.password || ''), u.salt), u.hash)
+      if (!ok) {
+        await q(`INSERT INTO login_attempts (k, n, at) VALUES ($1, 1, now()) ON CONFLICT (k) DO UPDATE SET
+          n = CASE WHEN login_attempts.at > now() - interval '10 minutes' THEN login_attempts.n + 1 ELSE 1 END,
+          at = CASE WHEN login_attempts.at > now() - interval '10 minutes' THEN login_attempts.at ELSE now() END`, [k])
+        return json(res, 401, { error: 'Incorrect email or password.' })
+      }
+      q(`DELETE FROM login_attempts WHERE k = $1 OR at < now() - interval '1 day'`, [k]).catch(() => {}) // clean up, don't wait
+      return json(res, 200, { user: pub(u) }, { 'Set-Cookie': issue(u) })
     }
     if (p === '/api/logout' && m === 'POST') return json(res, 200, { ok: true }, { 'Set-Cookie': cookie('', 0) })
 
